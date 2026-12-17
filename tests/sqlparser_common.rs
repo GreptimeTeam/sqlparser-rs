@@ -11163,6 +11163,71 @@ fn parse_deeply_nested_subquery_expr_hits_recursion_limits() {
 }
 
 #[test]
+fn parse_long_set_operation_chain_hits_limit() {
+    // The documented limit, see `MAX_SET_OPERATIONS`
+    const LIMIT: usize = 128;
+
+    fn parse(sql: &str) -> Result<Vec<Statement>, ParserError> {
+        Parser::parse_sql(&GenericDialect {}, sql)
+    }
+    fn chain(op: &str, operations: usize) -> String {
+        format!("SELECT 1{}", format!(" {op} SELECT 1").repeat(operations))
+    }
+
+    for op in ["UNION ALL", "UNION", "EXCEPT", "INTERSECT"] {
+        for template in [
+            "{}",
+            "EXPLAIN {}",
+            "({})",
+            "SELECT * FROM ({}) AS t",
+            "WITH t AS ({}) SELECT * FROM t",
+            "SELECT ({})",
+            "SELECT * FROM t WHERE a IN ({})",
+            "SELECT * FROM t WHERE EXISTS ({})",
+            "INSERT INTO t {}",
+            "CREATE VIEW v AS {}",
+        ] {
+            let sql = template.replace("{}", &chain(op, LIMIT));
+            assert!(parse(&sql).is_ok(), "{template} {op}");
+
+            let sql = template.replace("{}", &chain(op, LIMIT + 1));
+            assert_eq!(
+                parse(&sql),
+                Err(ParserError::RecursionLimitExceeded),
+                "{template} {op}"
+            );
+        }
+    }
+
+    // Rejected while parsing, so a huge AST is never built (nor dropped)
+    assert_eq!(
+        parse(&chain("UNION ALL", 100_000)),
+        Err(ParserError::RecursionLimitExceeded)
+    );
+
+    // Subqueries share the budget of their statement
+    let half = chain("UNION ALL", LIMIT / 2);
+    let nested = format!(
+        "SELECT * FROM ({half}) AS t{}",
+        " UNION ALL SELECT 1".repeat(LIMIT / 2)
+    );
+    assert!(parse(&nested).is_ok());
+    assert_eq!(
+        parse(&format!("{nested} UNION ALL SELECT 1")),
+        Err(ParserError::RecursionLimitExceeded)
+    );
+
+    // Each statement has its own budget
+    let full = chain("UNION ALL", LIMIT);
+    assert_eq!(parse(&format!("{full}; {full}; {full}")).unwrap().len(), 3);
+
+    // Backtracking does not count operations twice: `((...) JOIN ...)` is first
+    // tried as a derived table, then parsed again as a nested join
+    let sql = format!("SELECT * FROM (({full}) AS a CROSS JOIN b)");
+    assert!(parse(&sql).is_ok());
+}
+
+#[test]
 fn parse_with_recursion_limit() {
     let dialect = GenericDialect {};
 
