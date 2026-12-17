@@ -76,7 +76,7 @@ mod recursion {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use super::ParserError;
+    use super::{ParserError, MAX_SET_OPERATIONS};
 
     /// Tracks remaining recursion depth. This value is decremented on
     /// each call to [`RecursionCounter::try_decrease()`], when it reaches 0 an error will
@@ -88,8 +88,13 @@ mod recursion {
     ///
     /// Note: when "recursive-protection" feature is enabled, this crate uses additional stack overflow protection
     /// for some of its recursive methods. See [`recursive::recursive`] for more information.
+    ///
+    /// It also tracks how many more set operations the current statement may
+    /// contain, see [`RecursionCounter::try_count_set_operation()`].
     pub(crate) struct RecursionCounter {
         remaining_depth: Rc<Cell<usize>>,
+        remaining_set_operations: Rc<Cell<usize>>,
+        max_depth: usize,
     }
 
     impl RecursionCounter {
@@ -98,7 +103,35 @@ mod recursion {
         pub fn new(remaining_depth: usize) -> Self {
             Self {
                 remaining_depth: Rc::new(remaining_depth.into()),
+                remaining_set_operations: Rc::new(MAX_SET_OPERATIONS.into()),
+                max_depth: remaining_depth,
             }
+        }
+
+        /// Counts one set operation against the statement's budget.
+        ///
+        /// Returns [`Err`] if the budget is used up.
+        ///
+        /// Unlike the depth, the budget is not given back when a method returns,
+        /// as the AST that was built stays nested. It is reset once the outermost
+        /// [`DepthGuard`] is dropped, which is when a statement ends.
+        pub fn try_count_set_operation(&self) -> Result<(), ParserError> {
+            let remaining = self.remaining_set_operations.get();
+            if remaining == 0 {
+                return Err(ParserError::RecursionLimitExceeded);
+            }
+            self.remaining_set_operations.set(remaining - 1);
+            Ok(())
+        }
+
+        /// The set operation budget left, to restore when backtracking.
+        pub fn remaining_set_operations(&self) -> usize {
+            self.remaining_set_operations.get()
+        }
+
+        /// Restores a budget from [`RecursionCounter::remaining_set_operations()`].
+        pub fn restore_set_operations(&self, remaining: usize) {
+            self.remaining_set_operations.set(remaining);
         }
 
         /// Decreases the remaining depth by 1.
@@ -114,7 +147,11 @@ mod recursion {
                 Err(ParserError::RecursionLimitExceeded)
             } else {
                 self.remaining_depth.set(old_value - 1);
-                Ok(DepthGuard::new(Rc::clone(&self.remaining_depth)))
+                Ok(DepthGuard {
+                    remaining_depth: Rc::clone(&self.remaining_depth),
+                    remaining_set_operations: Rc::clone(&self.remaining_set_operations),
+                    is_outermost: old_value == self.max_depth,
+                })
             }
         }
     }
@@ -122,17 +159,17 @@ mod recursion {
     /// Guard that increases the remaining depth by 1 on drop
     pub struct DepthGuard {
         remaining_depth: Rc<Cell<usize>>,
+        remaining_set_operations: Rc<Cell<usize>>,
+        is_outermost: bool,
     }
 
-    impl DepthGuard {
-        fn new(remaining_depth: Rc<Cell<usize>>) -> Self {
-            Self { remaining_depth }
-        }
-    }
     impl Drop for DepthGuard {
         fn drop(&mut self) {
             let old_value = self.remaining_depth.get();
             self.remaining_depth.set(old_value + 1);
+            if self.is_outermost {
+                self.remaining_set_operations.set(MAX_SET_OPERATIONS);
+            }
         }
     }
 }
@@ -153,6 +190,13 @@ mod recursion {
         pub fn try_decrease(&self) -> Result<DepthGuard, super::ParserError> {
             Ok(DepthGuard {})
         }
+        pub fn try_count_set_operation(&self) -> Result<(), super::ParserError> {
+            Ok(())
+        }
+        pub fn remaining_set_operations(&self) -> usize {
+            0
+        }
+        pub fn restore_set_operations(&self, _remaining: usize) {}
     }
 
     pub struct DepthGuard {}
@@ -209,6 +253,16 @@ impl core::error::Error for ParserError {}
 
 // By default, allow expressions up to this deep before erroring
 const DEFAULT_REMAINING_DEPTH: usize = 50;
+
+/// Maximum number of set operations (`UNION`, `EXCEPT`, `INTERSECT`, `MINUS`) in
+/// one statement, including its subqueries.
+///
+/// A chain `a UNION b UNION c ...` is parsed in a loop, so the recursion limit
+/// does not bound it, but it builds an AST nested once per operation. Cloning,
+/// displaying, visiting or dropping that AST recurses, and overflows the stack
+/// if the chain is long enough.
+#[cfg(feature = "std")]
+const MAX_SET_OPERATIONS: usize = 128;
 
 // A constant EOF token that can be referenced.
 const EOF_TOKEN: TokenWithSpan = TokenWithSpan {
@@ -5133,11 +5187,15 @@ impl<'a> Parser<'a> {
         F: FnMut(&mut Parser) -> Result<T, ParserError>,
     {
         let index = self.index;
+        let set_operations = self.recursion_counter.remaining_set_operations();
         match f(self) {
             Ok(t) => Ok(t),
             Err(e) => {
                 // Unwind stack if limit exceeded
                 self.index = index;
+                // The tokens will be parsed again, do not count them twice
+                self.recursion_counter
+                    .restore_set_operations(set_operations);
                 Err(e)
             }
         }
@@ -14682,6 +14740,7 @@ impl<'a> Parser<'a> {
             if precedence >= next_precedence {
                 break;
             }
+            self.recursion_counter.try_count_set_operation()?;
             self.next_token(); // skip past the set operator
             let set_quantifier = self.parse_set_quantifier(&op);
             expr = SetExpr::SetOperation {
